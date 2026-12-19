@@ -47,3 +47,25 @@ def check_vendor_approved(vendor_name: str) -> dict:
         "rule": "vendor_approved",
         "reason": f"Vendor '{vendor_name}' is NOT on the approved supplier list. Needs supplier onboarding review."
     }
+
+def search_policy(query: str, k: int = 3) -> dict:
+    """Retrieve the policy sections most relevant to a question.
+
+    Unlike the checks above, this does not pass or fail anything: it gives the
+    agent the policy text to reason over and cite (passed is None).
+    """
+    from retrieval import get_index
+
+    k = max(1, min(int(k), 5))
+    results = get_index().search(query, k=k)
+    return {
+        "passed": None,
+        "rule": "policy_search",
+        "query": query,
+        "results": results,
+        "reason": (
+            f"Found {len(results)} relevant policy section(s): " + ", ".join(r["section_id"] for r in results)
+            if results
+            else "No policy section matched this query. Do not invent a rule; flag for human review instead."
+        ),
+    }

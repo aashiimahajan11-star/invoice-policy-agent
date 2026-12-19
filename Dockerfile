@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY *.py ./
 COPY sample_invoices ./sample_invoices
+COPY policies ./policies
 
 # Run as a non-root user.
 RUN useradd --create-home appuser
