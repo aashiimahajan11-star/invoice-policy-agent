@@ -1,5 +1,7 @@
 ## Invoice Policy Agent
 
+![CI](https://github.com/aashiimahajan11-star/invoice-policy-agent/actions/workflows/ci.yml/badge.svg)
+
 An agentic AI workflow that reviews supplier invoices against a company's expense policy by extracting structured data with GPT-4o-mini, then autonomously deciding which policy checks to run via OpenAI tool use.
 
 🔗 Live demo:** [invoice-policy-agent-aashi.streamlit.app](https://invoice-policy-agent-aashi.streamlit.app/)
@@ -95,6 +97,8 @@ Same Python code, different reasoning path, because the input changed.
 - Streamlit (UI + deployment)
 - pypdf (PDF text extraction)
 - python-dotenv (local secret management)
+- pytest, ruff, GitHub Actions (testing and CI)
+- Docker (containerised deployment)
 
 ## Running locally
 
@@ -106,11 +110,51 @@ echo "OPENAI_API_KEY=sk-your-key-here" > .env
 streamlit run app.py
 ```
 
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest -v
+```
+
+26 tests run without an API key or network access. The OpenAI client is replaced by a fake that returns scripted responses, so the agent loop itself is tested:
+
+- **Policy checks** (`tests/test_tools.py`): limits, boundaries, missing POs, approved and unknown vendors
+- **Agent loop** (`tests/test_agent.py`): tool results are fed back to the model, the step limit stops runaway loops, unknown tools and malformed arguments fail safely instead of crashing, and the verdict is logged
+- **Input handling** (`tests/test_io_utils.py`): UTF-8, UTF-8 with BOM, Windows-1252, and scanned PDFs with no text layer
+
+## CI/CD
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request:
+
+1. **Lint** with ruff
+2. **Test** with pytest
+3. **Build** the Docker image and **smoke test** it: start the container and wait for Streamlit's health check to respond
+
+## Running with Docker
+
+```bash
+docker build -t invoice-policy-agent .
+docker run -p 8501:8501 -e OPENAI_API_KEY=sk-your-key-here invoice-policy-agent
+```
+
+The API key is passed at run time and never stored in the image. The container runs as a non-root user and reads its port from `PORT`, so it can be deployed to Google Cloud Run as-is.
+
+## Structured logging
+
+Every extraction, tool call and verdict is logged as one JSON line to stdout, for example:
+
+```json
+{"timestamp": "2026-12-19T15:02:11+00:00", "level": "INFO", "logger": "invoice_agent", "message": "Agent finished", "event": "verdict", "invoice_number": "INV-001", "verdict": "REJECT", "tool_calls": 3, "steps": 2, "duration_ms": 2140}
+```
+
+This makes it possible to search logs for every `REJECT`, spot slow runs, or find failed tool calls (`"event": "tool_error"`).
+
 ## What I'd build next
 
 This is a deliberate demo, not a production system. To move it toward production I would add:
 
-- Evaluation harness — a labelled dataset of ~50 invoices with expected verdicts, run automatically on every code change, scoring agent accuracy
+- Evaluation harness — a labelled dataset of ~50 invoices with expected verdicts, scoring real model accuracy (the CI tests above check the code paths, not the model's judgement)
 - Persistence — Postgres for the audit log; every agent decision queryable by approver, vendor, date, verdict
 - Authentication and role-based access — separating the submitter, the agent, and the approver
 - Retry and fallback — handling OpenAI API errors and timeouts; degrading to a simpler heuristic when the model is unavailable

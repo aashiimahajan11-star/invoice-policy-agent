@@ -5,12 +5,12 @@ def check_line_amount_limit(description:str,line_total:float)-> dict:
         return{
             "passed" : False,
             "rule": "max_line_amount",
-            "reason" : f"line '{description} is eur{line_total:.2f},which exceeds the eur{MAX_LINE_AMOUNT:.2f}per line limit. Needs manager approval."
+            "reason" : f"Line '{description}' is €{line_total:.2f}, which exceeds the €{MAX_LINE_AMOUNT:.2f} per-line limit. Needs manager approval."
         }
     return{
             "passed" : True,
             "rule": "max_line_amount",
-            "reason" : f"line '{description} is (eur{line_total:.2f}), is within eur{MAX_LINE_AMOUNT:.2f}per line limit. Needs no manager approval."
+            "reason" : f"Line '{description}' is €{line_total:.2f}, within the €{MAX_LINE_AMOUNT:.2f} per-line limit. No manager approval needed."
         }
 
 

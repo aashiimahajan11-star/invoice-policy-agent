@@ -1,8 +1,11 @@
-from dotenv import load_dotenv
-
-from openai import OpenAI
 import json
+import re
+import time
 
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from logging_config import get_logger
 from tools import (
     check_line_amount_limit,
     check_po_required,
@@ -10,7 +13,21 @@ from tools import (
 )
 
 load_dotenv()
-client = OpenAI()
+logger = get_logger()
+
+MODEL = "gpt-4o-mini"
+VERDICTS = ("FLAG_FOR_REVIEW", "APPROVE", "REJECT")
+
+_client = None
+
+
+def get_client() -> OpenAI:
+    """Create the OpenAI client on first use, so importing this module
+    (e.g. in tests) does not need an API key."""
+    global _client
+    if _client is None:
+        _client = OpenAI()
+    return _client
 
 
 # Tell GPT what tools exist, what they do, and what arguments they take.
@@ -85,10 +102,45 @@ TOOL_FUNCTIONS = {
     "check_vendor_approved": check_vendor_approved,
 }
 
-def extract_invoice(invoice_text: str) -> dict:
-    """Stage 1: turn raw invoice text into structured JSON. (Same as Phase 3.)"""
+def run_tool(name: str, raw_arguments: str) -> tuple[dict, dict]:
+    """Run one tool call from the model. Returns (args, result).
+
+    Unknown tools or malformed arguments become a failed result instead of
+    crashing the agent, so the model can see the error and carry on.
+    """
+    try:
+        args = json.loads(raw_arguments or "{}")
+    except json.JSONDecodeError as exc:
+        logger.warning("Bad tool arguments", extra={"event": "tool_error", "tool": name, "error": str(exc)})
+        return {}, {"passed": False, "rule": name, "reason": f"Could not parse tool arguments: {exc}"}
+
+    func = TOOL_FUNCTIONS.get(name)
+    if func is None:
+        logger.warning("Unknown tool requested", extra={"event": "tool_error", "tool": name})
+        return args, {"passed": False, "rule": name, "reason": f"Unknown tool '{name}'."}
+
+    try:
+        result = func(**args)
+    except TypeError as exc:
+        logger.warning("Tool called with wrong arguments", extra={"event": "tool_error", "tool": name, "tool_args": args, "error": str(exc)})
+        return args, {"passed": False, "rule": name, "reason": f"Wrong arguments for '{name}': {exc}"}
+
+    logger.info("Tool call", extra={"event": "tool_call", "tool": name, "tool_args": args, "passed": result["passed"]})
+    return args, result
+
+
+def parse_verdict(report: str) -> str:
+    """Pull the overall verdict out of the agent's report text."""
+    match = re.search(r"\b(" + "|".join(VERDICTS) + r")\b", report or "")
+    return match.group(1) if match else "UNKNOWN"
+
+
+def extract_invoice(invoice_text: str, client: OpenAI | None = None) -> dict:
+    """Stage 1: turn raw invoice text into structured JSON."""
+    client = client or get_client()
+    start = time.perf_counter()
     response = client.chat.completions.create(
-        model="gpt-4o-mini",
+        model=MODEL,
         response_format={"type": "json_object"},
         messages=[
             {
@@ -98,11 +150,24 @@ def extract_invoice(invoice_text: str) -> dict:
             {"role": "user", "content": invoice_text}
         ]
     )
-    return json.loads(response.choices[0].message.content)
+    extracted = json.loads(response.choices[0].message.content)
+    logger.info(
+        "Invoice extracted",
+        extra={
+            "event": "extraction",
+            "invoice_number": extracted.get("invoice_number"),
+            "vendor_name": extracted.get("vendor_name"),
+            "duration_ms": round((time.perf_counter() - start) * 1000),
+        },
+    )
+    return extracted
 
 
-def run_agent(invoice_json: dict) -> str:
+def run_agent(invoice_json: dict, client: OpenAI | None = None, max_steps: int = 10) -> tuple[str, list]:
     """Stage 2: the agent loop. GPT decides which tools to call until it has enough info to give a verdict."""
+    client = client or get_client()
+    start = time.perf_counter()
+    invoice_number = invoice_json.get("invoice_number")
 
     system_prompt = (
         "You are an AI compliance agent reviewing supplier invoices against company expense policy. "
@@ -120,10 +185,9 @@ def run_agent(invoice_json: dict) -> str:
 
     # The loop: keep calling the model until it stops asking for tools.
     tool_log = []
-    max_steps = 10
     for step in range(max_steps):
         response = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=MODEL,
             messages=messages,
             tools=TOOL_SCHEMA,
         )
@@ -134,8 +198,7 @@ def run_agent(invoice_json: dict) -> str:
             messages.append(msg)  # the model's tool-call request
             for tool_call in msg.tool_calls:
                 name = tool_call.function.name
-                args = json.loads(tool_call.function.arguments)
-                result = TOOL_FUNCTIONS[name](**args)
+                args, result = run_tool(name, tool_call.function.arguments)
                 tool_log.append({
                     "name": name,
                     "args": args,
@@ -150,9 +213,23 @@ def run_agent(invoice_json: dict) -> str:
             continue  # back to the top: let GPT see results and decide what's next
 
         # No tool calls = model has finished and produced the final report.
-        # No tool calls = model has finished and produced the final report.
+        logger.info(
+            "Agent finished",
+            extra={
+                "event": "verdict",
+                "invoice_number": invoice_number,
+                "verdict": parse_verdict(msg.content),
+                "tool_calls": len(tool_log),
+                "steps": step + 1,
+                "duration_ms": round((time.perf_counter() - start) * 1000),
+            },
+        )
         return msg.content, tool_log
 
+    logger.error(
+        "Agent exceeded max steps",
+        extra={"event": "max_steps_exceeded", "invoice_number": invoice_number, "steps": max_steps, "tool_calls": len(tool_log)},
+    )
     return "Agent exceeded max steps without finishing.", tool_log
 
 

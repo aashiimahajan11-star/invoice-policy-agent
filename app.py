@@ -1,7 +1,7 @@
 import streamlit as st
-import json
 from agents import extract_invoice, run_agent
-from pypdf import PdfReader
+from io_utils import decode_text_bytes, extract_pdf_text
+
 st.set_page_config(page_title="Invoice Policy Agent", page_icon="📄", layout="wide")
 
 st.title("📄 Invoice Policy Agent")
@@ -28,31 +28,15 @@ if uploaded_file is not None:
     filename = uploaded_file.name.lower()
 
     if filename.endswith(".pdf"):
-        # PDF: extract text from each page using pypdf
-        from pypdf import PdfReader
-        reader = PdfReader(uploaded_file)
-        pages = [page.extract_text() or "" for page in reader.pages]
-        invoice_text = "\n".join(pages).strip()
-
-        if not invoice_text:
+        invoice_text = extract_pdf_text(uploaded_file)
+        if invoice_text is None:
             st.warning(
                 "Could not extract any text from this PDF. "
                 "It may be a scanned image rather than a text-based PDF. "
                 "OCR support is not built in yet."
             )
-            invoice_text = None
-
     else:
-        # TXT: decode bytes, tolerating different encodings
-        raw_bytes = uploaded_file.read()
-        for encoding in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
-            try:
-                invoice_text = raw_bytes.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            invoice_text = raw_bytes.decode("utf-8", errors="replace")
+        invoice_text = decode_text_bytes(uploaded_file.read())
 
 elif pasted_text.strip():
     invoice_text = pasted_text
