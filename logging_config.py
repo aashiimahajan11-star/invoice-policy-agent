@@ -21,6 +21,10 @@ _EXTRA_FIELDS = (
     "tool_calls",
     "steps",
     "duration_ms",
+    "citations",
+    "cited",
+    "unknown",
+    "not_retrieved",
     "error",
 )
 

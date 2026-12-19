@@ -6,10 +6,12 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from logging_config import get_logger
+from retrieval import known_section_ids
 from tools import (
     check_line_amount_limit,
     check_po_required,
     check_vendor_approved,
+    search_policy,
 )
 
 load_dotenv()
@@ -17,6 +19,7 @@ logger = get_logger()
 
 MODEL = "gpt-4o-mini"
 VERDICTS = ("FLAG_FOR_REVIEW", "APPROVE", "REJECT")
+CITATION_RE = re.compile(r"\b(?:EXP|PRC|VAT)-\d+\b")
 
 _client = None
 
@@ -92,6 +95,32 @@ TOOL_SCHEMA = [
                 "required": ["vendor_name"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_policy",
+            "description": (
+                "Search the company's written expense, procurement and VAT policies. "
+                "Returns the most relevant policy sections with their IDs (e.g. EXP-3). "
+                "Use it for anything the other tools do not check, such as catering, "
+                "VAT, payment method, subscriptions or duplicates, and cite the IDs you rely on."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "A short question about policy, e.g. 'catering cost per person limit'."
+                    },
+                    "k": {
+                        "type": "integer",
+                        "description": "How many sections to return (1-5). Default 3."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
     }
 ]
 
@@ -100,6 +129,7 @@ TOOL_FUNCTIONS = {
     "check_line_amount_limit": check_line_amount_limit,
     "check_po_required": check_po_required,
     "check_vendor_approved": check_vendor_approved,
+    "search_policy": search_policy,
 }
 
 def run_tool(name: str, raw_arguments: str) -> tuple[dict, dict]:
@@ -125,7 +155,7 @@ def run_tool(name: str, raw_arguments: str) -> tuple[dict, dict]:
         logger.warning("Tool called with wrong arguments", extra={"event": "tool_error", "tool": name, "tool_args": args, "error": str(exc)})
         return args, {"passed": False, "rule": name, "reason": f"Wrong arguments for '{name}': {exc}"}
 
-    logger.info("Tool call", extra={"event": "tool_call", "tool": name, "tool_args": args, "passed": result["passed"]})
+    logger.info("Tool call", extra={"event": "tool_call", "tool": name, "tool_args": args, "passed": result.get("passed")})
     return args, result
 
 
@@ -133,6 +163,27 @@ def parse_verdict(report: str) -> str:
     """Pull the overall verdict out of the agent's report text."""
     match = re.search(r"\b(" + "|".join(VERDICTS) + r")\b", report or "")
     return match.group(1) if match else "UNKNOWN"
+
+
+def check_citations(report: str, tool_log: list) -> dict:
+    """Compare the policy IDs cited in the report with what was actually retrieved.
+
+    - unknown: IDs that do not exist in any policy document (hallucinated rules)
+    - not_retrieved: real IDs the agent cited without retrieving them this run
+    """
+    cited = sorted(set(CITATION_RE.findall(report or "")))
+    retrieved = {
+        r["section_id"]
+        for entry in tool_log
+        if entry["name"] == "search_policy"
+        for r in entry["result"].get("results", [])
+    }
+    known = known_section_ids()
+    return {
+        "cited": cited,
+        "unknown": [c for c in cited if c not in known],
+        "not_retrieved": [c for c in cited if c in known and c not in retrieved],
+    }
 
 
 def extract_invoice(invoice_text: str, client: OpenAI | None = None) -> dict:
@@ -171,11 +222,15 @@ def run_agent(invoice_json: dict, client: OpenAI | None = None, max_steps: int =
 
     system_prompt = (
         "You are an AI compliance agent reviewing supplier invoices against company expense policy. "
-        "You have tools to check individual line items, PO requirements, and vendor approval status. "
+        "You have tools to check individual line items, PO requirements, and vendor approval status, "
+        "and a search_policy tool that retrieves sections of the written company policy. "
         "Decide which checks are needed for THIS invoice, call each tool with the right arguments, "
-        "wait for results, and then produce a final structured exception report. "
+        "and use search_policy for anything else on the invoice that policy might cover. "
+        "Only rely on policy text you have retrieved: if no section covers an issue, say so and flag it "
+        "for human review rather than inventing a rule. Then produce a final structured exception report. "
         "The report should clearly state: overall verdict (APPROVE / FLAG_FOR_REVIEW / REJECT), "
-        "and a bullet list of each check performed with pass/fail and reasoning."
+        "and a bullet list of each check performed with pass/fail and reasoning, citing the policy "
+        "section ID (e.g. EXP-3) behind each point."
     )
 
     messages = [
@@ -213,6 +268,12 @@ def run_agent(invoice_json: dict, client: OpenAI | None = None, max_steps: int =
             continue  # back to the top: let GPT see results and decide what's next
 
         # No tool calls = model has finished and produced the final report.
+        citations = check_citations(msg.content, tool_log)
+        if citations["unknown"] or citations["not_retrieved"]:
+            logger.warning(
+                "Report cites policy it did not retrieve",
+                extra={"event": "citation_warning", "invoice_number": invoice_number, **citations},
+            )
         logger.info(
             "Agent finished",
             extra={
@@ -221,6 +282,7 @@ def run_agent(invoice_json: dict, client: OpenAI | None = None, max_steps: int =
                 "verdict": parse_verdict(msg.content),
                 "tool_calls": len(tool_log),
                 "steps": step + 1,
+                "citations": citations["cited"],
                 "duration_ms": round((time.perf_counter() - start) * 1000),
             },
         )
@@ -245,7 +307,7 @@ if __name__ == "__main__":
     print("\n🤖 Running compliance agent...\n")
     report, tool_log = run_agent(extracted)
     for entry in tool_log:
-        print(f"  🔧 {entry['name']}({entry['args']}) → passed={entry['result']['passed']}")
+        print(f"  🔧 {entry['name']}({entry['args']}) → passed={entry['result'].get('passed')}")
     print("\n📋 Final report:\n")
     print(report)
 
